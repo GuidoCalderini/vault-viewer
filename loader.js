@@ -97,17 +97,21 @@
     setTimeout(() => { $("bandeau").style.display = "none"; $("bandeau-btn").style.display = ""; }, 6000);
   }
   // Pastille « n en attente » (changements gardés dans le téléphone, pas encore dans OneDrive).
-  let attenteAvant = 0;
+  let attenteAvant = 0, attenteMasquee = 0;   // 2026-11-28 : un toucher masque la pastille (elle cachait des boutons) ; elle revient si de nouveaux changements s'ajoutent
   function montrerAttente(n) {
     const p = $("attente"); if (!p) return;
-    p.textContent = `⏳ ${n} en attente`; p.style.display = n ? "block" : "none";
+    if (!n || n < attenteMasquee) attenteMasquee = 0;
+    p.textContent = `⏳ ${n} en attente`; p.style.display = n && n > attenteMasquee ? "block" : "none";
     if (attenteAvant && !n) dire("Changements en attente envoyés à OneDrive ✓");
     else if (!attenteAvant && n && pageOuverte) dire(HORS_LIGNE
       ? "Hors ligne : le changement est gardé dans le téléphone et partira à la prochaine connexion."
       : "Pas de connexion : le changement est gardé dans le téléphone et partira tout seul.");
     attenteAvant = n;
   }
-  $("attente").addEventListener("click", () => { if (HORS_LIGNE) seConnecterDepuisHorsLigne(); else VV.fs.flush().catch(() => {}); });
+  $("attente").addEventListener("click", () => {   // toucher = réessayer (en ligne) ET masquer la pastille
+    attenteMasquee = attenteAvant; $("attente").style.display = "none";
+    if (!HORS_LIGNE) VV.fs.flush().catch(() => {});
+  });
 
   async function ouvrirPage() {
     const fs = VV.fs;
