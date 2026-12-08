@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Relais YouTube — Vault Viewer</title>
+<!--
+  Relais YouTube du Vault Viewer (v1.0, 2026-12-07) — dépôt public vault-viewer (GitHub Pages).
+  Pourquoi : YouTube refuse les lecteurs intégrés qui n'envoient pas d'en-tête Referer (« Erreur 153 »).
+  Le Vault Viewer s'ouvre en file:// et n'en envoie pas ; cette page, servie en https, en envoie un.
+  Le Vault Viewer l'affiche dans un cadre et la pilote par postMessage :
+    page → relais : {vv:"yt", cmd:"load"|"seek"|"play"|"pause"|"rate"|"mute"|"unmute", id, t, play, r}
+    relais → page : {vv:"yt", ev:"hello"|"ready"|"tick"|"error", t, d, s, id, r, m, code}
+  Aucune donnée personnelle : seulement l'identifiant de la vidéo et le temps de lecture.
+-->
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p{position:absolute;inset:0;width:100%;height:100%}</style>
+</head>
+<body>
+<div id="p"></div>
+<script>
+"use strict";
+let P = null, ready = false, q = [];
+const up = m => { try { parent.postMessage(Object.assign({vv:"yt"}, m), "*"); } catch (e) {} };
+const run = f => { if (ready) { try { f(); } catch (e) {} } else q.push(f); };
+addEventListener("message", e => {
+  const d = e.data; if (!d || d.vv !== "yt" || e.source !== parent) return;
+  if (d.cmd === "load") run(() => d.play ? P.loadVideoById({videoId:d.id, startSeconds:+d.t || 0}) : P.cueVideoById({videoId:d.id, startSeconds:+d.t || 0}));
+  else if (d.cmd === "seek") run(() => P.seekTo(+d.t || 0, true));
+  else if (d.cmd === "play") run(() => P.playVideo());
+  else if (d.cmd === "pause") run(() => P.pauseVideo());
+  else if (d.cmd === "rate") run(() => P.setPlaybackRate(+d.r || 1));
+  else if (d.cmd === "mute") run(() => P.mute());
+  else if (d.cmd === "unmute") run(() => P.unMute());
+});
+window.onYouTubeIframeAPIReady = () => {
+  P = new YT.Player("p", {width:"100%", height:"100%", playerVars:{rel:0, playsinline:1, modestbranding:1},
+    events:{
+      onReady:() => { ready = true; const x = q; q = []; x.forEach(f => { try { f(); } catch (e) {} }); up({ev:"ready"}); },
+      onError:e => up({ev:"error", code:e.data})
+    }});
+  setInterval(() => { if (!ready) return; try { up({ev:"tick", t:P.getCurrentTime(), d:P.getDuration(), s:P.getPlayerState(), id:(P.getVideoData() || {}).video_id || "", r:P.getPlaybackRate(), m:P.isMuted()}); } catch (e) {} }, 250);
+};
+up({ev:"hello"});
+const s = document.createElement("script"); s.src = "https://www.youtube.com/iframe_api"; document.head.appendChild(s);
+</script>
+</body>
+</html>
