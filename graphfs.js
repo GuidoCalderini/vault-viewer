@@ -23,6 +23,30 @@
   const PREFETCH_MAX = 1.5 * 1024 * 1024; // gardés d'avance pour le hors ligne : textes jusqu'à cette taille
   const PREFETCH_EXT = /\.(md|txt|json|csv|tsv|canvas|base|ya?ml|css|svg)$/i;
   const JOUR = 86400000;
+  // 2026-12-14 (correctif prévu à l'audit du 2026-11-09) : le contenu est gardé en ArrayBuffer (« buf »), plus en Blob.
+  // Sur iOS, un Blob mis dans IndexedDB peut être refusé à l'écriture, ou devenir illisible après la fermeture de
+  // l'application : rien n'était alors gardé (tout retéléchargé à chaque lancement) ou une lecture ne finissait jamais.
+  // Au-delà de BUF_MAX (très gros livres), on garde encore un Blob pour ne pas doubler la mémoire.
+  const BUF_MAX = 24 * 1024 * 1024;
+  const REQ_MS = 25000;                 // une requête Graph sans réponse (en-têtes) après ce délai est abandonnée
+  const tailleDe = (c) => (c && c.buf ? c.buf.byteLength : c && c.blob ? c.blob.size : 0);
+  const aContenu = (c) => !!(c && (c.buf || c.blob));
+  async function enregistrement(eTag, blob) {
+    if (blob.size <= BUF_MAX) return { eTag, buf: await blob.arrayBuffer(), type: blob.type || "" };
+    return { eTag, blob };
+  }
+  // Relit un enregistrement du cache ; null s'il est illisible (ancien Blob perdu par iOS) : on retéléchargera.
+  async function relire(c) {
+    if (!c) return null;
+    if (c.buf) return new Blob([c.buf], { type: c.type || "" });
+    if (c.blob) {
+      const ok = await Promise.race([c.blob.slice(0, 1).arrayBuffer().then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 1500))]);
+      return ok ? c.blob : null;
+    }
+    return null;
+  }
+  const texteDe = async (c) => (c.buf ? new TextDecoder().decode(c.buf) : c.blob.text());
+  const enTexte = (eTag, texte) => ({ eTag, buf: new TextEncoder().encode(texte).buffer, type: "text/plain;charset=utf-8" });
   const DOSSIER_CONFLITS = "Conflits (téléphone)";
   const TREE_VERSION = 1;
 
@@ -147,7 +171,12 @@
       const tok = await this.getToken();
       const headers = Object.assign({ Authorization: "Bearer " + tok }, opts.headers || {});
       this.stats.requetes++;
-      const r = await this.limit(() => fetch(url.startsWith("http") ? url : GRAPH + url, Object.assign({}, opts, { headers })));
+      const r = await this.limit(() => {
+        const ac = new AbortController(); const t = setTimeout(() => ac.abort(), REQ_MS);
+        return fetch(url.startsWith("http") ? url : GRAPH + url, Object.assign({ signal: ac.signal }, opts, { headers }))
+          .catch((e) => { if (e && e.name === "AbortError") { const err = new Error("Le réseau ne répond pas (" + REQ_MS / 1000 + " s)."); err.delai = true; throw err; } throw e; })
+          .finally(() => clearTimeout(t));
+      });
       if ((r.status === 429 || r.status === 503 || r.status === 504) && tries < 4) {
         const wait = (parseInt(r.headers.get("Retry-After") || "0", 10) || 2 ** tries) * 1000;
         await sleep(Math.min(wait, 30000)); return this.req(url, opts, tries + 1);
@@ -360,18 +389,20 @@
       const garde = this.gardes.has(it.id);
       const c = await idbGet("content", it.id).catch(() => null);
       if (c && c.eTag && c.eTag === it.eTag) {
-        this.stats.depuisCache++;
-        if (!garde && c.blob && c.blob.size > GROS) this.garderGros(it.id);
-        return c.blob;
+        const b = await relire(c);
+        if (b) { this.stats.depuisCache++; if (!garde && tailleDe(c) > GROS) this.garderGros(it.id); return b; }
+        this.stats.cacheIllisible = (this.stats.cacheIllisible || 0) + 1;
       }
       if (this.offline) {
         // Hors ligne : une version plus ancienne vaut mieux que rien.
-        if (c && c.blob) { this.stats.depuisCache++; return c.blob; }
+        const b = await relire(c);
+        if (b) { this.stats.depuisCache++; return b; }
         const e = new Error(`« ${it.name} » n'est pas gardé dans le téléphone (mode hors ligne).`); e.horsLigne = true; throw e;
       }
       const blob = await this.telecharger(it); this.stats.telecharges++;
       if (blob.size <= (garde ? LIVRE_MAX : CACHE_MAX)) {
-        await idbPut("content", it.id, { eTag: it.eTag, blob }).catch(() => {});
+        try { await idbPut("content", it.id, await enregistrement(it.eTag, blob)); }
+        catch (e) { this.stats.cacheRefuse = (this.stats.cacheRefuse || 0) + 1; this.stats.cacheErreur = String((e && e.message) || e); }
         if (!garde && blob.size > GROS) this.garderGros(it.id);
       }
       return blob;
@@ -486,7 +517,7 @@
           if (!x.id || x.trop || this.offline || !this.gardes.has(x.id)) continue;
           const it = this.items.get(x.id); if (!it) continue;
           const c = await idbGet("content", it.id).catch(() => null);
-          if (c && c.blob && c.eTag === it.eTag) continue;
+          if (aContenu(c) && c.eTag === it.eTag) continue;
           try { await this.content(it); } catch (e) { if (horsLigne(e)) break; this.log("livre gardé : " + (e.message || e)); }
           try { this.onLivres && this.onLivres(); } catch (e) {}
         }
@@ -498,7 +529,7 @@
       const out = [];
       for (const x of this.gardesInfo) {
         let garde = false;
-        if (x.id && !x.trop) { const it = this.items.get(x.id); const c = await idbGet("content", x.id).catch(() => null); garde = !!(c && c.blob && (!it || !it.eTag || c.eTag === it.eTag || this.offline)); }
+        if (x.id && !x.trop) { const it = this.items.get(x.id); const c = await idbGet("content", x.id).catch(() => null); garde = !!(aContenu(c) && (!it || !it.eTag || c.eTag === it.eTag || this.offline)); }
         out.push(Object.assign({}, x, { garde }));
       }
       return out;
@@ -524,7 +555,7 @@
       const info = new Map(this.gardesInfo.filter((x) => x.id).map((x) => [x.id, x]));
       const fichiers = [], notes = { n: 0, size: 0 };
       keys.forEach((id, i) => {
-        const v = vals[i]; const size = (v && v.blob && v.blob.size) || 0;
+        const v = vals[i]; const size = tailleDe(v);
         const it = this.items.get(id), x = info.get(id);
         const path = (x && x.path) || (it ? this.pathOf(id) : "");
         let raison = null;
@@ -561,7 +592,7 @@
       const keys = (await idbKeys("content").catch(() => [])) || [], vals = (await idbAll("content").catch(() => [])) || [];
       let n = 0;
       for (let i = 0; i < keys.length; i++) {
-        const id = keys[i], size = (vals[i] && vals[i].blob && vals[i].blob.size) || 0;
+        const id = keys[i], size = tailleDe(vals[i]);
         if (this.gardes.has(id) || this.pending.has(id) || size > GROS) continue;
         await idbDel("content", id).catch(() => {}); n++;
       }
@@ -637,7 +668,7 @@
           job.baseText = eux.text; job.baseETag = eux.raw.eTag; texte = f.texte;
           if (texte === eux.text) {                              // rien à ajouter : la version de OneDrive suffit
             this.put(eux.raw, job.parentId);
-            if (eux.text.length <= CACHE_MAX) idbPut("content", eux.raw.id, { eTag: eux.raw.eTag, blob: corps(eux.text) }).catch(() => {});
+            if (eux.text.length <= CACHE_MAX) idbPut("content", eux.raw.id, enTexte(eux.raw.eTag, eux.text)).catch(() => {});
             this.save().catch(() => {});
             await this.finConflit(job, perdus, gagnant, perdant);
             return envoye;
@@ -649,7 +680,7 @@
         if (job.isNew || String(job.id).startsWith("local:")) this.adopt(job, raw);
         this.put(raw, job.parentId);
         job.baseETag = raw.eTag; job.baseText = texte;
-        if (texte.length <= CACHE_MAX) idbPut("content", raw.id, { eTag: raw.eTag, blob: corps(texte) }).catch(() => {});
+        if (texte.length <= CACHE_MAX) idbPut("content", raw.id, enTexte(raw.eTag, texte)).catch(() => {});
         this.save().catch(() => {});
         await this.finConflit(job, perdus, gagnant, perdant);
         return envoye;
@@ -693,7 +724,7 @@
       if (existingId) {
         const it = this.items.get(existingId); job.baseETag = (it && it.eTag) || null;
         const c = await idbGet("content", existingId).catch(() => null);
-        if (c && c.eTag && c.eTag === job.baseETag) job.baseText = await c.blob.text();
+        if (c && c.eTag && c.eTag === job.baseETag) job.baseText = await texteDe(c);
       }
       try { await this.send(job); return this.items.get(job.id); }
       catch (e) { if (!horsLigne(e)) throw e; }
