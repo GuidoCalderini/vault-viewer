@@ -15,7 +15,7 @@
   const FRAIS = PARAMS.has("frais");
   // ?page=… : ouvrir une autre page du vault (ex. une sauvegarde) pour le diagnostic.
   const PAGE = PARAMS.get("page") || cfg.pageFile;
-  const rapport = { version: "chargeur-10", horsLigne: HORS_LIGNE, frais: FRAIS, mode: (matchMedia("(display-mode: standalone)").matches || navigator.standalone) ? "PWA" : "navigateur", etapes: [] };
+  const rapport = { version: "chargeur-13", horsLigne: HORS_LIGNE, frais: FRAIS, mode: (matchMedia("(display-mode: standalone)").matches || navigator.standalone) ? "PWA" : "navigateur", etapes: [] };
   const t0 = performance.now();
   function etat(t, d) {
     $("etat").textContent = t; $("detail").textContent = d || "";
@@ -76,7 +76,7 @@
 
   const VV = window.VV = {
     fs: new GraphFS({
-      getToken, vaultFolders: cfg.vaultFolders, skipDirs: cfg.skipDirs, ecartJours: cfg.ecartJours,
+      getToken, vaultFolders: cfg.vaultFolders, skipDirs: cfg.skipDirs, ecartJours: cfg.ecartJours, fixes: [cfg.pageFile],
       canWrite: (p) => { const n = String(p).normalize("NFC"); return !!cfg.ecriture && !(cfg.interdits || []).some((re) => re.test(n)); },
       onStatus: ({ attente }) => montrerAttente(attente),
       onConflict: ({ nom, conflits, gagnant, copie, dossier }) => {
@@ -113,6 +113,25 @@
     if (!HORS_LIGNE) VV.fs.flush().catch(() => {});
   });
 
+  // Nouvelle version de la page (2026-12-23, demande de Guido) : téléchargée en arrière-plan pendant qu'il se sert de l'ancienne.
+  // Elle n'est jamais échangée en cours d'usage : elle s'ouvre au prochain lancement, ou tout de suite avec « ⟳ Page ».
+  let etagOuvert = null, etagPret = null, preparation = null;
+  function preparerPage() {
+    if (preparation) return preparation;
+    preparation = (async () => {
+      const fs = VV.fs, it = fs.child(fs.rootId, PAGE);
+      if (!it || !it.eTag || fs.offline || it.eTag === etagOuvert || it.eTag === etagPret) return;
+      if ((await fs.eTagGarde(it.id)) !== it.eTag) {
+        if ((await fs.reglage("wifiSeulement")) && fs.enCellulaire()) return;
+        await fs.content(it);
+      }
+      if ((await fs.eTagGarde(it.id)) !== it.eTag) return;      // pas gardée (place refusée) : rien à annoncer
+      etagPret = it.eTag; rapport.pagePrete = true;
+      dire("Nouvelle version du Vault prête : elle s'ouvrira la prochaine fois. Pour l'avoir tout de suite : « ⟳ Page ».");
+    })().catch((e) => { rapport.pagePreteEchec = String((e && e.message) || e).slice(0, 200); }).finally(() => { preparation = null; });
+    return preparation;
+  }
+
   async function ouvrirPage() {
     const fs = VV.fs;
     const it = fs.child(fs.rootId, PAGE);
@@ -122,6 +141,7 @@
     fs.onEssai = (d) => { $("etat").textContent = "Ouverture de la page… (Microsoft est lent, on insiste)"; $("detail").textContent = quoi + " · " + d; };
     const html = await (await fs.content(it)).text();
     fs.onEssai = null;
+    etagOuvert = fs.lus.get(it.id) || null;      // la version vraiment affichée (hors ligne : peut être plus vieille que l'inventaire)
     // La porte de la page : un dossier racine fourni d'avance remplace le sélecteur de dossier.
     const porte = "<script>window.__testRootPromise = Promise.resolve(parent.VV.fs.root); window.__VV_TELEPHONE = true;<\/script>";
     const avecPorte = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + porte) : porte + html;
@@ -173,8 +193,9 @@
 
   // Démarrage rapide (2026-11-14, demande de Guido) : si l'appareil a déjà une version gardée et que Guido est connecté,
   // la page s'ouvre tout de suite depuis l'appareil (comme le hors ligne), puis la connexion et la synchro se font
-  // en arrière-plan. Ce qui a changé ailleurs arrive comme d'habitude ; une nouvelle version de la page attend le
-  // prochain lancement (on le dit). Si la connexion a expiré : le bandeau « Se reconnecter ». Rien n'est jamais perdu :
+  // en arrière-plan. Ce qui a changé ailleurs arrive comme d'habitude ; une nouvelle version de la page se télécharge
+  // pendant ce temps et attend le prochain lancement (preparerPage). Sans réseau : pareil, la synchro se fera plus tard.
+  // Si la connexion a expiré : le bandeau « Se reconnecter ». Rien n'est jamais perdu :
   // les changements faits entre-temps attendent dans la file, comme hors ligne.
   async function demarrerRapide() {
     cacherBoutons();
@@ -183,24 +204,24 @@
     try { at = await VV.fs.openOffline(); } catch (e) { at = null; }
     if (at == null) { VV.fs.offline = false; return demarrer(); }
     rapport.rapide = true; rapport.versionDu = at && new Date(at).toISOString();
-    const avant = VV.fs.child(VV.fs.rootId, PAGE), etagAvant = avant && avant.eTag;
     try { await ouvrirPage(); }
     catch (e) { VV.fs.offline = false; rapport.rapideEchec = String(e.message || e).slice(0, 200); return demarrer(); }
     try {
+      if (navigator.onLine === false) throw new Error("pas de réseau");
       const compte = app.getActiveAccount() || app.getAllAccounts()[0];
       await avecDelai(app.acquireTokenSilent({ scopes: cfg.scopes, account: compte }), 20000);
       VV.fs.offline = false;
       const r = await VV.fs.sync(); rapport.inventaire = r;
       garderDAvance();
-      const apres = VV.fs.child(VV.fs.rootId, PAGE);
-      if (apres && etagAvant && apres.eTag !== etagAvant) dire("Une nouvelle version du Vault est prête : touche « ⟳ Page » pour l'avoir.");
+      preparerPage();
       if (r && r.changements) { try { $("cadre").contentWindow.__vvRefresh && $("cadre").contentWindow.__vvRefresh(); } catch (e) {} }
     } catch (e) {
       rapport.connexion = (e.errorCode || "") + " " + (e.message || e);
+      VV.fs.offline = true;      // on continue avec ce qui est gardé (sinon une note pas gardée ferait attendre le réseau) ; rafraichir() repasse en ligne
       if (e instanceof msal.InteractionRequiredAuthError) {
         reconnexion = true;
         $("bandeau-texte").textContent = "La connexion à OneDrive a expiré."; $("bandeau").style.display = "block";
-      } else dire("OneDrive ne répond pas pour l'instant : tes changements sont gardés dans l'appareil et partiront tout seuls.");
+      } else dire((navigator.onLine === false ? "Pas de réseau : version gardée dans l'appareil. Tes" : "OneDrive ne répond pas pour l'instant : tes") + " changements sont gardés dans l'appareil et partiront tout seuls.");
     }
   }
 
@@ -234,6 +255,9 @@
   VV.recharger = () => {
     if (HORS_LIGNE) return seConnecterDepuisHorsLigne();
     if (navigator.onLine === false) { dire("Pas de réseau : impossible de télécharger la nouvelle version pour l'instant.", true); return; }
+    // La nouvelle version est déjà dans l'appareil et l'inventaire est frais : on l'ouvre tout de suite, sans repasser par la synchro.
+    const it = VV.fs.child(VV.fs.rootId, PAGE);
+    if (etagPret && it && it.eTag === etagPret && Date.now() - VV.fs.lastSync < 130000) return location.replace(redirectUri);
     location.replace(redirectUri + "?frais=1");   // la page rouvre d'elle-même l'écran où on était
   };
   $("btn-horsligne").addEventListener("click", () => location.replace(redirectUri + "?horsligne=1"));
@@ -248,6 +272,7 @@
         await VV.fs.flush();
         const r = await VV.fs.sync();
         VV.fs.offline = false;                           // démarrage rapide : la synchro a marché, on repasse en ligne
+        preparerPage();
         if (r && r.changements) { VV.fs.prefetch().catch(() => {}); try { $("cadre").contentWindow.__vvRefresh && $("cadre").contentWindow.__vvRefresh(); } catch (e) {} }
       } catch (e) {} finally { syncEnCours = null; }
     })();
@@ -256,7 +281,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && Date.now() - VV.fs.lastSync > 10000) rafraichir();
   });
-  addEventListener("online", () => { if (!HORS_LIGNE) VV.fs.flush().catch(() => {}); });
+  addEventListener("online", () => { if (!HORS_LIGNE) { if (pageOuverte && VV.fs.offline) rafraichir(); else VV.fs.flush().catch(() => {}); } });
   // Pendant qu'on lit : un coup d'œil aux changements toutes les 2 minutes (seulement les différences).
   setInterval(() => { if (document.visibilityState === "visible" && Date.now() - VV.fs.lastSync > 110000) rafraichir(); }, 30000);
 
@@ -286,9 +311,9 @@
       const comptes = app.getAllAccounts();
       if (!comptes.length) { etat("Bienvenue", "Connecte-toi avec ton compte Microsoft (Hotmail)."); montre("btn-connexion", true); offrirHorsLigne(); return; }
       app.setActiveAccount(app.getActiveAccount() || comptes[0]);
-      // Déjà connecté et une version gardée dans l'appareil : on ouvre tout de suite (pas au retour d'une connexion).
+      // Compte connu et une version gardée dans l'appareil : on ouvre tout de suite, même sans réseau (pas au retour d'une connexion).
       if (FRAIS) { try { history.replaceState(null, "", redirectUri); } catch (e) {} }
-      if (!retour && !FRAIS && navigator.onLine !== false && cfg.demarrageRapide !== false && (await VV.fs.peekSaved().catch(() => 0))) return demarrerRapide();
+      if (!retour && !FRAIS && cfg.demarrageRapide !== false && (await VV.fs.peekSaved().catch(() => 0))) return demarrerRapide();
       await demarrer();
     } catch (e) { echec("Connexion impossible", e); montre("btn-connexion", true); }
   })();

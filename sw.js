@@ -1,13 +1,16 @@
-// Service worker minimal : réseau d'abord, cache en secours (fichiers de la page seulement).
-// Si le réseau ne répond pas en 4 s (réseau faible), on sert la copie gardée : le chargeur s'ouvre
-// quand même et peut proposer le hors ligne. Ne met jamais en cache les réponses de Microsoft ni de OneDrive.
-const CACHE = "vv-chargeur-12";
+// Service worker minimal (fichiers du chargeur seulement).
+// Chargeur 13 (2026-12-23) : la copie gardée d'abord, sans attendre GitHub (avant : réseau d'abord, jusqu'à 4 s d'attente).
+// Une nouvelle version arrive en bloc : quand CE fichier change (nom du cache), le navigateur retélécharge toute la liste en
+// arrière-plan, et elle sert au lancement suivant. Donc : À CHAQUE CHANGEMENT DU CHARGEUR, MONTER LE NUMÉRO DE CACHE,
+// sinon les appareils ne verront jamais le changement. Ne met jamais en cache les réponses de Microsoft ni de OneDrive.
+const CACHE = "vv-chargeur-13";
 // pdf.js (jsDelivr) : gardé dans « vv-cdn » pour lire les PDF hors ligne (versions fixes : le cache d'abord).
 const CDN = "vv-cdn";
 const FICHIERS = ["./", "index.html", "loader.js", "graphfs.js", "config.js", "essai.html", "essai.js", "lib/msal-browser.min.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FICHIERS)).then(() => self.skipWaiting()));
+  // cache: "reload" : jamais une vieille copie du cache HTTP (GitHub Pages : 10 min).
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FICHIERS.map((f) => new Request(f, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== CDN).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
@@ -19,15 +22,6 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (e.request.method !== "GET" || url.origin !== self.location.origin) return;
-  const garde = () => caches.match(e.request, { ignoreSearch: true });
-  const reseau = fetch(e.request).then((r) => {
-    if (r.ok) { const copie = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copie)); }
-    return r;
-  });
-  const delai = new Promise((res) => setTimeout(() => res(null), 4000));
-  e.respondWith(
-    Promise.race([reseau, delai])
-      .then((r) => r || garde().then((c) => c || reseau))
-      .catch(() => garde())
-  );
+  // Le cache de cette version seulement ; ce qui n'y est pas (ex. yt.html) vient du réseau, sans être gardé.
+  e.respondWith(caches.open(CACHE).then((c) => c.match(e.request, { ignoreSearch: true })).then((r) => r || fetch(e.request)));
 });

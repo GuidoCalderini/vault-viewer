@@ -135,7 +135,7 @@
   }
 
   class GraphFS {
-    constructor({ getToken, vaultFolders, skipDirs, canWrite, log, onStatus, onConflict, ecartJours }) {
+    constructor({ getToken, vaultFolders, skipDirs, canWrite, log, onStatus, onConflict, ecartJours, fixes }) {
       this.getToken = getToken;
       this.vaultFolders = vaultFolders;
       this.skip = new Set(skipDirs || []);
@@ -160,7 +160,12 @@
       this.gardesInfo = [];          // [{id, path, size, epingle, trop, manque}]
       this.gardesP = null;
       this.onLivres = null;
+      this.fixes = (fixes || []).map(nfc);   // fichiers de la racine jamais effacés par la règle des gros fichiers (la page elle-même)
+      this.lus = new Map();                  // id -> eTag de la version vraiment lue (cache ou téléchargement)
     }
+    estFixe(id) { const it = this.items.get(id); return !!it && it.parent === this.rootId && this.fixes.includes(it.name); }
+    // eTag de la version gardée dans l'appareil (null si rien de lisible).
+    async eTagGarde(id) { const c = await idbGet("content", id).catch(() => null); return aContenu(c) ? c.eTag || null : null; }
     chargerGardes() {
       return this.gardesP ||= idbGet("kv", "livres").then((l) => { this.gardesInfo = l || []; this.gardes = new Set(this.gardesInfo.filter((x) => x.id && !x.trop).map((x) => x.id)); }).catch(() => {});
     }
@@ -390,16 +395,16 @@
       const c = await idbGet("content", it.id).catch(() => null);
       if (c && c.eTag && c.eTag === it.eTag) {
         const b = await relire(c);
-        if (b) { this.stats.depuisCache++; if (!garde && tailleDe(c) > GROS) this.garderGros(it.id); return b; }
+        if (b) { this.stats.depuisCache++; this.lus.set(it.id, c.eTag); if (!garde && tailleDe(c) > GROS) this.garderGros(it.id); return b; }
         this.stats.cacheIllisible = (this.stats.cacheIllisible || 0) + 1;
       }
       if (this.offline) {
         // Hors ligne : une version plus ancienne vaut mieux que rien.
         const b = await relire(c);
-        if (b) { this.stats.depuisCache++; return b; }
+        if (b) { this.stats.depuisCache++; this.lus.set(it.id, c.eTag); return b; }
         const e = new Error(`« ${it.name} » n'est pas gardé dans le téléphone (mode hors ligne).`); e.horsLigne = true; throw e;
       }
-      const blob = await this.telecharger(it); this.stats.telecharges++;
+      const blob = await this.telecharger(it); this.stats.telecharges++; this.lus.set(it.id, it.eTag);
       if (blob.size <= (garde ? LIVRE_MAX : CACHE_MAX)) {
         try { await idbPut("content", it.id, await enregistrement(it.eTag, blob)); }
         catch (e) { this.stats.cacheRefuse = (this.stats.cacheRefuse || 0) + 1; this.stats.cacheErreur = String((e && e.message) || e); }
@@ -451,8 +456,8 @@
     garderGros(id) {
       this.grosChain = this.grosChain.then(async () => {
         await this.chargerGardes();
-        let l = ((await idbGet("kv", "gros").catch(() => null)) || []).filter((x) => x !== id && !this.gardes.has(x));
-        if (!this.gardes.has(id)) l.unshift(id);
+        let l = ((await idbGet("kv", "gros").catch(() => null)) || []).filter((x) => x !== id && !this.gardes.has(x) && !this.estFixe(x));
+        if (!this.gardes.has(id) && !this.estFixe(id)) l.unshift(id);
         for (const vieux of l.slice(GROS_N)) await idbDel("content", vieux).catch(() => {});
         await idbPut("kv", "gros", l.slice(0, GROS_N));
       }).catch(() => {});
