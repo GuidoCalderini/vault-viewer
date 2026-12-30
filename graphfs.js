@@ -8,6 +8,7 @@
    sa version est gardée. Si le fichier a aussi changé ailleurs (412) : fusion ligne par ligne ; là où
    les deux ont touché les mêmes lignes, l'ordinateur gagne si les deux changements ont moins de 5 jours
    d'écart, sinon le plus récent gagne ; la version perdante est gardée dans « Conflits (téléphone)/ ».
+   Exception (2026-12-30, décision de Guido) : la lecture (surlignages, positions, minutes) se réunit, rien ne perd — lectFusion.
    Sans réseau, connexion expirée ou mode hors ligne : file d'attente (IndexedDB), envoyée dès que
    possible avec la même règle. Hors ligne, tout est lu dans le cache (inventaire + contenu). */
 (function () {
@@ -132,6 +133,96 @@
       i = a + 1; j = ja + 1; k = ka + 1;
     }
     return { texte: out.join("\n"), conflits };
+  }
+
+  /* ---------- lecture : le plus d'information gagne (décision de Guido, 2026-12-30) ----------
+     Surlignages, commentaires et signets (section « ## Surlignages de la liseuse ») : réunis par identifiant. Positions : par livre, la plus
+     récente. Journal de lecture : les minutes et les pages des deux appareils s'additionnent.
+     lectFusion(chemin, base, moi, eux, gagnant, reste) → {texte, conflits} ou null si le fichier n'est pas de la lecture.
+       base : la version d'où « moi » est parti, ou null. Avec elle, ce qu'un appareil a effacé pendant que l'autre n'y touchait pas reste
+       effacé ; sans elle, tout est gardé (un surlignage en trop s'efface, un surlignage perdu ne revient pas).
+       reste(base, moi, eux) : fusion du reste de la note.
+     MÊME CODE dans graphfs.js (chargeur) et dans la page (app/25-doublons/01-moteur.js) : changer les deux. */
+  const LECT_POS = "Bibliothèque/Positions de lecture.json", LECT_JOUR = "Bibliothèque/Journal de lecture.json", LECT_TITRE = /^##\s+Surlignages de la liseuse\s*$/i;
+  const LECT_JETON = "\u0002surlignages\u0002";
+  const lectEgal = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  function lectPositions(B, M, T){
+    const b = B?.livres || {}, m = M.livres || {}, t = T.livres || {}, livres = {};
+    for (const k of new Set([...Object.keys(t), ...Object.keys(m)])){
+      if (B && b[k] && (!m[k] || !t[k]) && lectEgal(b[k], m[k] || t[k])) continue;   // livre retiré d'un côté, pas touché de l'autre
+      livres[k] = !m[k] ? t[k] : !t[k] ? m[k] : (m[k].updated || 0) > (t[k].updated || 0) ? m[k] : t[k];
+    }
+    return {...M, ...T, livres};
+  }
+  function lectJournal(B, M, T){
+    const b = B?.jours || {}, m = M.jours || {}, t = T.jours || {}, jours = {}, r1 = n => Math.round(n * 10) / 10;
+    for (const d of [...new Set([...Object.keys(t), ...Object.keys(m)])].sort()){
+      jours[d] = {};
+      for (const l of new Set([...Object.keys(t[d] || {}), ...Object.keys(m[d] || {})])){
+        const x = m[d]?.[l] || {}, y = t[d]?.[l] || {}, o = b[d]?.[l] || {}, e = jours[d][l] = {...x, ...y};
+        for (const c of ["web", "min"]) if (x[c] != null || y[c] != null) e[c] = B ? r1((y[c] || 0) + Math.max(0, (x[c] || 0) - (o[c] || 0))) : Math.max(x[c] || 0, y[c] || 0);   // sans base : on ne sait pas ce qui est compté deux fois
+        if (x.kindle != null || y.kindle != null) e.kindle = Math.max(x.kindle || 0, y.kindle || 0);
+      }
+    }
+    return {...M, ...T, jours};
+  }
+  /* découpe une note : {L : lignes sans \r, avec un jeton à la place de la section, items, intro} */
+  function lectNote(txt){
+    const L = String(txt).split("\n").map(l => l.replace(/\r$/, "")), s = L.findIndex(l => LECT_TITRE.test(l)); if (s < 0) return {L, a:false, items:[], intro:[]};
+    let e = L.length; for (let i = s + 1; i < L.length; i++) if (/^#{1,2}\s/.test(L[i])){ e = i; break; }
+    const items = [], intro = [L[s]]; let chap = "", cur = null;
+    for (const l of L.slice(s + 1, e)){
+      const h = l.match(/^#{3,6}\s+(.*)$/); if (h){ chap = h[1].trim(); cur = null; continue; }
+      const c = l.match(/^>\s*\[![a-z0-9-]+\].*%%vv\s+([\d.]+)\s+\S+\s+(\S+)\s*%%\s*$/i);
+      if (c){ items.push(cur = {id:c[2], frac:+c[1], chap, L:[l]}); continue; }
+      if (cur) cur.L.push(l); else if (l.trim()) (items.length ? items.at(-1).L : intro).push(l);
+    }
+    for (const it of items) while (it.L.length > 1 && !it.L.at(-1).trim()) it.L.pop();
+    return {L:[...L.slice(0, s), LECT_JETON, ...L.slice(e)], a:true, items, intro};
+  }
+  const LECT_MOT = /^>\s*\*\*(?:Ma note|Pour Claude|Fait par Claude[^*]*?)\s*:\*\*\s*/i;
+  function lectBloc(o, g, p){   // même surlignage changé des deux côtés : g = version qui gagne, p = l'autre, o = base (ou undefined)
+    const corps = x => x.L.filter(l => !LECT_MOT.test(l)), mots = x => x.L.filter(l => LECT_MOT.test(l)), nu = l => l.replace(LECT_MOT, "").trim();
+    const src = o && lectEgal(corps(o), corps(g)) ? p : g, notes = mots(g).slice(), vieux = new Set(o ? mots(o) : []);
+    for (const l of mots(p)){
+      if (vieux.has(l) || notes.some(n => nu(n).includes(nu(l)))) continue;
+      const i = notes.findIndex(n => nu(l).includes(nu(n))); if (i >= 0) notes[i] = l; else notes.push(l);
+    }
+    return {...src, L:[...corps(src), ...notes]};
+  }
+  function lectSurlignages(B, M, T, gagnant){
+    const ix = N => new Map((N ? N.items : []).map(i => [i.id, i])), b = ix(B), m = ix(M), t = ix(T), out = [], memes = (x, y) => lectEgal(x.L, y.L);
+    for (const id of new Set([...t.keys(), ...m.keys()])){
+      const x = m.get(id), y = t.get(id), o = b.get(id);
+      if (!x || !y){ if (!(o && memes(o, x || y))) out.push(x || y); continue; }
+      if (memes(x, y)) out.push(y); else if (o && memes(o, x)) out.push(y); else if (o && memes(o, y)) out.push(x);
+      else out.push(gagnant === "moi" ? lectBloc(o, x, y) : lectBloc(o, y, x));
+    }
+    if (!out.length) return [];
+    const L = [...(T.a ? T : M).intro, ""]; let chap = "";
+    for (const i of out.sort((p, q) => p.frac - q.frac)){ if (i.chap !== chap){ chap = i.chap; if (chap) L.push("### " + chap, ""); } L.push(...i.L, ""); }
+    return L;
+  }
+  function lectRemettre(L, bloc){   // la section à la place du jeton ; sans jeton : avant la table des matières, sinon à la fin
+    let i = L.indexOf(LECT_JETON);
+    if (i < 0 && bloc.length){ i = L.findIndex(l => /^#\s+Table des matières\s*$/i.test(l)); if (i < 0) i = L.length; L = [...L.slice(0, i), LECT_JETON, ...L.slice(i)]; if (i && L[i - 1].trim()){ L.splice(i, 0, ""); i++; } }
+    if (i < 0) return L;
+    return [...L.slice(0, i), ...bloc, ...L.slice(i + 1).filter(l => l !== LECT_JETON)];
+  }
+  function lectFusion(chemin, base, moi, eux, gagnant, reste){
+    const p = String(chemin || "").normalize("NFC");
+    if (p === LECT_POS || p === LECT_JOUR){
+      const lis = s => JSON.parse(String(s).replace(/^\uFEFF/, "")); let B = null; if (base != null) try { B = lis(base); } catch {}
+      const v = (p === LECT_POS ? lectPositions : lectJournal)(B, lis(moi), lis(eux)); return {texte:lectEgal(v, lis(eux)) ? eux : JSON.stringify(v, null, 1), conflits:0};
+    }
+    if (!/\.md$/i.test(p)) return null;
+    const M = lectNote(moi), T = lectNote(eux), B = base == null ? null : lectNote(base); if (!M.a && !T.a && !p.startsWith("Bibliothèque/Livres/")) return null;
+    const nl = eux.includes("\r\n") ? "\r\n" : "\n", bloc = lectSurlignages(B, M, T, gagnant), tous = [B, M, T].filter(Boolean);
+    const lu = tous.map(N => (N.L.find(l => /^LastRead:\s*\S/.test(l)) || "")).sort().at(-1);   // dernière lecture : la date la plus récente, jamais un conflit
+    if (lu) for (const N of tous){ const i = N.L.findIndex(l => /^LastRead:/.test(l)); if (i >= 0) N.L[i] = lu; }
+    const r = reste(B && B.L.join("\n"), M.L.join("\n"), T.L.join("\n"));
+    let out = lectRemettre(r.texte.split("\n"), bloc).join("\n"); if (/\n$/.test(eux)) out = out.replace(/\s*$/, "\n");
+    return {texte:out.replace(/\n/g, nl), conflits:r.conflits};
   }
 
   class GraphFS {
@@ -666,7 +757,10 @@
           const tEux = Date.parse(fsi.lastModifiedDateTime || eux.raw.lastModifiedDateTime || "") || 0;
           gagnant = (job.at || 0) - tEux > this.ecart ? "moi" : "eux";
           let f;
-          if (job.baseText == null) f = eux.text === texte ? { texte, conflits: 0 } : { texte: gagnant === "moi" ? texte : eux.text, conflits: 1 };
+          try { f = lectFusion(job.path, job.baseText, texte, eux.text, gagnant, (b, m, t) => b != null ? fusion3(b, m, t, gagnant) : m === t ? { texte: t, conflits: 0 } : { texte: gagnant === "moi" ? m : t, conflits: 1 }); }
+          catch (e) { this.log("fusion de lecture : " + (e.message || e)); }   // fichier illisible : la règle générale
+          if (f) { /* lecture : le plus d'information gagne (2026-12-30) */ }
+          else if (job.baseText == null) f = eux.text === texte ? { texte, conflits: 0 } : { texte: gagnant === "moi" ? texte : eux.text, conflits: 1 };
           else f = fusion3(job.baseText, texte, eux.text, gagnant);
           if (f.conflits) perdant = gagnant === "moi" ? { qui: "ordinateur", texte: eux.text } : { qui: "téléphone", texte };
           perdus += f.conflits;
@@ -825,5 +919,6 @@
   }
 
   window.GraphFS = GraphFS;
+  window.GraphFS.lectFusion = lectFusion;
   window.GraphFS.fusion3 = fusion3;   // exposé pour les tests
 })();

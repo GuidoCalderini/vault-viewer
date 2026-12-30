@@ -3,7 +3,7 @@
 // Une nouvelle version arrive en bloc : quand CE fichier change (nom du cache), le navigateur retélécharge toute la liste en
 // arrière-plan, et elle sert au lancement suivant. Donc : À CHAQUE CHANGEMENT DU CHARGEUR, MONTER LE NUMÉRO DE CACHE,
 // sinon les appareils ne verront jamais le changement. Ne met jamais en cache les réponses de Microsoft ni de OneDrive.
-const CACHE = "vv-chargeur-13";
+const CACHE = "vv-chargeur-14";
 // pdf.js (jsDelivr) : gardé dans « vv-cdn » pour lire les PDF hors ligne (versions fixes : le cache d'abord).
 const CDN = "vv-cdn";
 const FICHIERS = ["./", "index.html", "loader.js", "graphfs.js", "config.js", "essai.html", "essai.js", "lib/msal-browser.min.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
