@@ -6,12 +6,12 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>Relais YouTube — Vault Viewer</title>
 <!--
-  Relais YouTube du Vault Viewer (v1.0, 2026-12-07) — dépôt public vault-viewer (GitHub Pages).
+  Relais YouTube du Vault Viewer (v1.1, 2026-12-31) — dépôt public vault-viewer (GitHub Pages).
   Pourquoi : YouTube refuse les lecteurs intégrés qui n'envoient pas d'en-tête Referer (« Erreur 153 »).
   Le Vault Viewer s'ouvre en file:// et n'en envoie pas ; cette page, servie en https, en envoie un.
   Le Vault Viewer l'affiche dans un cadre et la pilote par postMessage :
     page → relais : {vv:"yt", cmd:"load"|"seek"|"play"|"pause"|"rate"|"mute"|"unmute", id, t, play, r}
-    relais → page : {vv:"yt", ev:"hello"|"ready"|"tick"|"error", t, d, s, id, r, m, code}
+    relais → page : {vv:"yt", ev:"hello"|"ready"|"tick"|"error", t, d, s, id, r, m, ad, code}   (ad = une pub joue, v1.1)
   Aucune donnée personnelle : seulement l'identifiant de la vidéo et le temps de lecture.
 -->
 <style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p{position:absolute;inset:0;width:100%;height:100%}</style>
@@ -33,13 +33,17 @@ addEventListener("message", e => {
   else if (d.cmd === "mute") run(() => P.mute());
   else if (d.cmd === "unmute") run(() => P.unMute());
 });
+/* Pub ? progressState décrit ce qui joue vraiment : pendant une pub, sa durée n'est pas celle de la vidéo et on ne peut pas s'y déplacer.
+   Un des deux signes suffit. Champ non documenté : absent = false. */
+const pub = () => { try { const p = P.playerInfo.progressState, d = P.getDuration(); if (!p || !(p.duration > 0) || !(d > 0) || (P.getVideoData() || {}).isLive) return false;
+  return p.allowSeeking === false || Math.abs(p.duration - d) > 2; } catch (e) { return false; } };
 window.onYouTubeIframeAPIReady = () => {
   P = new YT.Player("p", {width:"100%", height:"100%", playerVars:{rel:0, playsinline:1, modestbranding:1},
     events:{
       onReady:() => { ready = true; const x = q; q = []; x.forEach(f => { try { f(); } catch (e) {} }); up({ev:"ready"}); },
       onError:e => up({ev:"error", code:e.data})
     }});
-  setInterval(() => { if (!ready) return; try { up({ev:"tick", t:P.getCurrentTime(), d:P.getDuration(), s:P.getPlayerState(), id:(P.getVideoData() || {}).video_id || "", r:P.getPlaybackRate(), m:P.isMuted()}); } catch (e) {} }, 250);
+  setInterval(() => { if (!ready) return; try { up({ev:"tick", t:P.getCurrentTime(), d:P.getDuration(), s:P.getPlayerState(), id:(P.getVideoData() || {}).video_id || "", r:P.getPlaybackRate(), m:P.isMuted(), ad:pub()}); } catch (e) {} }, 250);
 };
 up({ev:"hello"});
 const s = document.createElement("script"); s.src = "https://www.youtube.com/iframe_api"; document.head.appendChild(s);
